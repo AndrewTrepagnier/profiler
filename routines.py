@@ -1,158 +1,20 @@
 """
+This is a standalone reference of the profiling wrapper created for HIPPYNN.
+It wraps PyTorch's autograd profiler to make performance analysis simple.
 
-Routines for setting up and performing training
+Original context: https://github.com/lanl/hippynn/issues/127
+
+Much of the code is replicated from LANL/HIPPYNN library with the addition of my profiler
 
 """
-import sys
-import collections
-import warnings
-from dataclasses import dataclass
-import copy
-import timeit
 
-from typing import Callable, Union, Optional
 import torch
-
-import pickle
-
-from . import serialization
-from .metric_tracker import MetricTracker
-from .controllers import Controller, is_scheduler_like
-from .device import set_devices
-from .. import tools
-from .assembly import TrainingModules
-from .step_functions import get_step_function
-from ..databases import Database
-
-
-from .. import custom_kernels
-
-
-@dataclass
-class SetupParams:
-    """
-    :param stopping_key:  name of validation metric for stopping
-    :param controller: Optional -- Controller object for LR scheduling and ending experiment.
-                        If not provided, will be constructed from parameters below.
-    :param Device: Where to train the model.
-                   Falls back to CUDA if available.
-                   Specify a tuple of device numbers to use DataParallel.
-    :param max_epochs: Optional -- maximum number of epochs to train.
-                    Mandatory if controller not provided.
-    :param batch_size:
-                    Only used if the controller itself is not specified.
-                    Mandatory if controller not provided.
-    :param eval_batch_size:
-                    Only used if the controller itself is not specified.
-    :param scheduler: scheduler passed to the controller
-    :param optimizer: Pytorch optimizer or optimizer class. Defaults to Adam.
-    :param learning_rate: If an optimizer class is provided, the learning rate is used to construct the optimizer.
-    :param fraction_train_eval: What fraction of the training dataset to evaluate in the evaluation phase
-
-    All params after stopping_key, controller, and device are optional and can be built into a controller.
-
-    .. Note::
-
-        Multiple GPUs is an experimental feature that is currently under debugging.
-    """
-
-    device: Optional[Union[torch.device, str]] = None
-    controller: Optional[Union[Controller, Callable]] = None
-    stopping_key: Optional[str] = None
-    optimizer: Union[torch.optim.Optimizer, Callable] = torch.optim.Adam
-    learning_rate: Optional[float] = None
-    scheduler: Union[torch.optim.lr_scheduler._LRScheduler, Callable] = None
-    batch_size: Optional[int] = None
-    eval_batch_size: Optional[int] = None
-    max_epochs: Optional[int] = None
-    fraction_train_eval: Optional[float] = 0.1
-
-    _controller_params = (
-        "stopping_key",
-        "optimizer",
-        "learning_rate",
-        "scheduler",
-        "batch_size",
-        "eval_batch_size",
-        "max_epochs",
-        "fraction_train_eval",
-    )
-
-    def __post_init__(self):
-        if self.eval_batch_size is None:
-            self.eval_batch_size = self.batch_size
-        if isinstance(self.controller, Controller):
-            # Warn if extra arguments are specified, but only if they are not default values.
-            for param_str in self._controller_params:
-                pval = getattr(self, param_str)
-                classpval = getattr(self.__class__, param_str)
-                if pval is not None and pval is not classpval:
-                    print(
-                        "Warning: When controller is specified, argument "
-                        f"'{param_str}' should be given to the controller. "
-                        f"Value ({getattr(self,param_str)}) ignored.",
-                        file=sys.stderr,
-                    )
-        else:
-            # Throw error if not enough arguments specified
-            for param_str in self._controller_params:
-                if param_str in ("scheduler", "eval_batch_size"):
-                    continue
-                if getattr(self, param_str) is None:
-                    raise ValueError(f"When controller is not specified, argument '{param_str}' must be specified.")
-
-
-def setup_and_train(
-    training_modules: TrainingModules,
-    database: Database,
-    setup_params: SetupParams,
-    store_all_better=False,
-    store_best=True,
-    store_every=0
-):
-    """
-    :param: training_modules: see :func:`setup_training`
-    :param: database: see :func:`train_model`
-    :param: setup_params: see :func:`setup_training`
-    :param: store_all_better: Save the state dict for each model doing better than a previous one
-    :param: store_best: Save a checkpoint for the best model
-    :param: store_every: Save a checkpoint for every certain epochs
-    :return: See :func:`train_model`
-
-    Shortcut for setup_training followed by train_model.
-
-    .. Note::
-        The training loop will capture KeyboardInterrupt exceptions to abort the experiment early.
-        If you would like to gracefully kill training programmatically, see :func:`train_model` with callbacks argument.
-    .. Note::
-        Saves files in the current running directory; recommend you switch
-        to a fresh directory with a descriptive name for your experiment.
-
-    """
-    # Set up objects for training.
-
-    training_modules, controller, metric_tracker = setup_training(
-        training_modules=training_modules, setup_params=setup_params
-    )
-
-    # Actually do the training
-    return train_model(
-        training_modules=training_modules,
-        database=database,
-        controller=controller,
-        metric_tracker=metric_tracker,
-        callbacks=None,
-        batch_callbacks=None,
-        store_all_better=store_all_better,
-        store_best=store_best,
-        store_every=store_every
-    )
 
 
 def setup_and_profile(
-    training_modules: TrainingModules,
-    database: Database,
-    setup_params: SetupParams,
+    training_modules,
+    database,
+    setup_params,
     profile_epochs: int = 3,
     batches_per_epoch: int = 5,
     trace_file: str = "profile_trace.json",
@@ -160,25 +22,139 @@ def setup_and_profile(
     """
     Profile training for performance analysis.
 
-    This function provides the same interface as :func:`setup_and_train`, but runs
-    a short training loop under a PyTorch profiler context and exports results
-    for visualization.
+    Drop-in replacement for setup_and_train() that runs a short profiled
+    training loop instead of full training.
 
-    :param training_modules: see :func:`setup_training`
-    :param database: see :func:`train_model`
-    :param setup_params: see :func:`setup_training`
-    :param profile_epochs: Number of epochs to profile (default: 3)
-    :param batches_per_epoch: Number of batches per epoch to profile (default: 5)
-    :param trace_file: Output path for Chrome trace file (default: "profile_trace.json")
+    Args:
+        training_modules: Tuple of (model, loss, evaluator) from assemble_for_training()
+        database: HIPPYNN Database object with train/valid/test splits
+        setup_params: SetupParams with optimizer, batch_size, learning_rate, etc.
+        profile_epochs: Number of epochs to profile (default: 3)
+        batches_per_epoch: Batches per epoch to profile (default: 5)
+        trace_file: Output filename for Chrome trace (default: "profile_trace.json")
 
-    :return: Path to the saved trace file
-
-    .. Note::
-        The setup_params max_epochs is ignored; profiling uses profile_epochs instead.
-
-    .. Note::
-        Open chrome://tracing in Chrome browser to visualize the trace file.
-
+    Returns:
+        Path to the saved trace file
     """
-    raise NotImplementedError("setup_and_profile is not yet implemented")
+    
+    
+    from hippynn.experiment.routines import setup_training
+    from hippynn.experiment.step_functions import get_step_function
+    
+   
+    if setup_params.max_epochs > profile_epochs:
+        print(f"Note: setup_and_profile uses {profile_epochs} epochs for profiling "
+              f"(your setting of {setup_params.max_epochs} epochs is temporarily ignored). "
+              f"This provides enough data to analyze performance without excessive runtime.")
+    
+    
+    training_modules, controller, metric_tracker = setup_training(
+        training_modules=training_modules,
+        setup_params=setup_params,
+    )
+    
+    model, loss, evaluator = training_modules
+    
+   
+    if not database.splitting_completed:
+        raise ValueError("Database has not been split. Please split the database before profiling.")
+    
+    
+    database.inputs = evaluator.db_info['inputs']
+    database.targets = evaluator.db_info['targets']
+    
+    
+    n_inputs = len(database.inputs)
+    n_targets = len(database.targets)
+    device = evaluator.model_device
+    optimizer = controller.optimizer
+    step_function = get_step_function(optimizer)
+    
+    use_cuda = (device.type == "cuda")
+    
+    print(f"Profiling {profile_epochs} epochs x {batches_per_epoch} batches on {device}")
+    
+    #Wrap training loop in PyTorch's profiler context manager
+    with torch.autograd.profiler.profile(
+        enabled=True,
+        use_cuda=use_cuda,
+        record_shapes=True,
+        with_stack=True,
+    ) as prof:
+        
+        for epoch in range(profile_epochs):
+            model.train()
+            train_gen = database.make_generator("train", "train", batch_size=controller.batch_size)
+            
+            for batch_idx, batch in enumerate(train_gen):
+                if batch_idx >= batches_per_epoch:
+                    break
+                
+                
+                batch = [item.to(device=device, non_blocking=True) for item in batch]
+                batch_inputs = batch[:n_inputs]
+                batch_targets = batch[-n_targets:]
+                batch_targets = [x.requires_grad_(False) for x in batch_targets]
+                
+                
+                batch_model_outputs = step_function(optimizer, model, loss, batch_inputs, batch_targets)
+                del batch_model_outputs
+    
+    
+    prof.export_chrome_trace(trace_file)
+    
+    
+    print(f"\nProfile saved to: {trace_file}")
+    print("Open chrome://tracing in Chrome to visualize.")
+    print("For guidance: https://hippynn.readthedocs.io/en/latest/examples/profiling.html\n")
+    print(prof.key_averages().table(sort_by="cpu_time_total", row_limit=15))
+    
+    return trace_file
 
+
+def minimal_profiler_example():
+    """
+    Stripped-down example showing just the PyTorch profiler mechanics.
+    """
+    import torch
+    import torch.nn as nn
+    
+    # Simple model
+    model = nn.Sequential(
+        nn.Linear(100, 50),
+        nn.ReLU(),
+        nn.Linear(50, 10),
+    )
+    
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+    loss_fn = nn.MSELoss()
+    
+    # Fake data
+    inputs = torch.randn(32, 100)
+    targets = torch.randn(32, 10)
+    
+    print("Running minimal profiler example...")
+    
+    # THE PROFILER CONTEXT MANAGER
+    with torch.autograd.profiler.profile(
+        enabled=True,
+        use_cuda=torch.cuda.is_available(),
+        record_shapes=True,
+        with_stack=True,
+    ) as prof:
+        
+        # A few training steps
+        for step in range(5):
+            optimizer.zero_grad()
+            output = model(inputs)
+            loss = loss_fn(output, targets)
+            loss.backward()
+            optimizer.step()
+    prof.export_chrome_trace("minimal_trace.json")
+    print("\nTrace saved to: minimal_trace.json")
+    print(prof.key_averages().table(sort_by="cpu_time_total", row_limit=10))
+
+
+if __name__ == "__main__":
+    
+    minimal_profiler_example()
